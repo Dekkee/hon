@@ -1,25 +1,46 @@
 import logging
 from datetime import timedelta
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
+import awscrt
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
+from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers import config_validation as cv, aiohttp_client
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
-from pyhon import Hon
 
-from . import appliance_list_patch
-from .const import DOMAIN, PLATFORMS, MOBILE_ID, CONF_REFRESH_TOKEN
+from .const import (
+    CONF_INTEGRATION,
+    CONF_REFRESH_TOKEN,
+    DOMAIN,
+    INTEGRATION,
+    MOBILE_ID,
+    PLATFORMS,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
-# Work around Haier's 2026-06 appliance-list API migration: route pyhon's
-# appliance enumeration at the new unified-api endpoint so devices stop
-# showing up as unavailable. See appliance_list_patch for details.
-appliance_list_patch.apply()
+# A failed pyhon import is raised from async_setup_entry, so that the awscrt
+# version check runs first: with the old awscrt still loaded, importing the
+# new awscrt.mqtt5 fails already here.
+_pyhon_import_error: ImportError | None = None
+try:
+    from pyhon import Hon
+
+    from . import wine_cellar
+except ImportError as err:
+    _pyhon_import_error = err
+
+# pyhon logs every record twice; the HA log gets only the anonymized pyhon_ha copy.
+# The NullHandler stops Python's last-resort handler printing raw records to stderr.
+logging.getLogger("pyhon").addHandler(logging.NullHandler())
+logging.getLogger("pyhon").propagate = False
+logging.getLogger("pyhon_ha").propagate = True
 
 HON_SCHEMA = vol.Schema(
     {
@@ -33,8 +54,36 @@ CONFIG_SCHEMA = vol.Schema(
     extra=vol.ALLOW_EXTRA,
 )
 
+ISSUE_RESTART_REQUIRED = "restart_required"
+
+
+async def check_awscrt_version(hass: HomeAssistant) -> None:
+    # HA upgrades awscrt when installing pyhon after another integration
+    # (e.g. cloud via botocore) has already loaded the old binary
+    loaded = awscrt.__version__
+    installed = await hass.async_add_executor_job(version, "awscrt")
+    if loaded == installed:
+        ir.async_delete_issue(hass, DOMAIN, ISSUE_RESTART_REQUIRED)
+        return
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        ISSUE_RESTART_REQUIRED,
+        is_fixable=True,
+        severity=ir.IssueSeverity.ERROR,
+        translation_key=ISSUE_RESTART_REQUIRED,
+        translation_placeholders={"loaded": loaded, "installed": installed},
+    )
+    raise ConfigEntryError(
+        f"awscrt {installed} was installed while {loaded} was already loaded, "
+        "restart Home Assistant"
+    )
+
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    await check_awscrt_version(hass)
+    if _pyhon_import_error is not None:
+        raise _pyhon_import_error
     session = aiohttp_client.async_get_clientsession(hass)
     if (config_dir := hass.config.config_dir) is None:
         raise ValueError("Missing Config Dir")
@@ -47,28 +96,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         refresh_token=entry.data.get(CONF_REFRESH_TOKEN, ""),
     ).create()
 
-    # Save the new refresh token
+    # Save the new refresh token; entries created before the marker get it here
     hass.config_entries.async_update_entry(
-        entry, data={**entry.data, CONF_REFRESH_TOKEN: hon.api.auth.refresh_token}
+        entry,
+        data={
+            **entry.data,
+            CONF_REFRESH_TOKEN: hon.api.auth.refresh_token,
+            CONF_INTEGRATION: INTEGRATION,
+        },
     )
 
     async def _async_poll() -> dict[str, Any]:
-        """Periodic REST refresh as a fallback for MQTT push.
-
-        pyhon delivers live state via AWS IoT MQTT push, but that
-        subscription can silently stall with no auto-recovery short of a
-        restart. Polling on an interval bounds staleness and keeps state
-        usable even while push is dead.
-        """
+        """Refresh AC state if MQTT goes silent, leaving other appliances alone."""
         for appliance in hon.appliances:
+            if appliance.appliance_type != "AC":
+                continue
             try:
                 await appliance.update()
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.warning(
-                    "Polling refresh failed for %s: %s",
-                    getattr(appliance, "nick_name", appliance),
-                    err,
-                )
+            except Exception:  # pylint: disable=broad-exception-caught
+                _LOGGER.warning("AC polling failed, retrying on the next interval")
         return {}
 
     coordinator: DataUpdateCoordinator[dict[str, Any]] = DataUpdateCoordinator(
@@ -79,25 +125,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         update_interval=timedelta(seconds=60),
         update_method=_async_poll,
     )
-
-    @callback
-    def _push_update(data: Any) -> None:
-        """Apply a pyhon push update on the event loop.
-
-        pyhon-revived delivers MQTT push notifications from the awscrt
-        network thread and invokes this subscriber synchronously (see
-        pyhon.connection.mqtt.MQTTClient._on_publish_received ->
-        Hon.notify). Calling the loop-affine ``async_set_updated_data``
-        directly from that foreign thread raises a thread-safety error on
-        HA Core 2026.5.x, so we marshal it onto the event loop.
-        """
-        hass.loop.call_soon_threadsafe(coordinator.async_set_updated_data, data)
-
-    hon.subscribe_updates(_push_update)
+    hon.subscribe_updates(coordinator.async_set_updated_data)
 
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.unique_id] = {"hon": hon, "coordinator": coordinator}
 
+    wine_cellar.async_prepare_devices(hass, entry, hon.appliances)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     return True
@@ -111,6 +144,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     unload = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload:
+        # Stops MQTT and the maintenance refresh; a reload would leave them running
+        await hass.data[DOMAIN].pop(entry.unique_id)["hon"].close()
         if not hass.data[DOMAIN]:
             hass.data.pop(DOMAIN, None)
     return unload
